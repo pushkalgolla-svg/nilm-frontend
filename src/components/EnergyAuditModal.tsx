@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { Printer, Download, X, ShieldCheck, CheckCircle2 } from "lucide-react";
 
 interface EnergyAuditModalProps {
@@ -24,13 +24,50 @@ export default function EnergyAuditModal({
   onClose,
   auditData,
 }: EnergyAuditModalProps) {
+  const [sha256Hash, setSha256Hash] = useState<string>("Computing SHA-256...");
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const payload = JSON.stringify({
+      energyKwh: auditData.energyKwh,
+      costInr: auditData.costInr,
+      peakDemandKw: auditData.peakDemandKw,
+      carbonG: auditData.carbonG,
+      tariffSlot: auditData.tariffSlot,
+      tariffRate: auditData.tariffRate,
+      appliances: auditData.appliances,
+      timestamp: auditData.timestamp,
+    });
+
+    if (typeof window !== "undefined" && window.crypto?.subtle) {
+      const encoded = new TextEncoder().encode(payload);
+      window.crypto.subtle
+        .digest("SHA-256", encoded)
+        .then((buf) => {
+          if (cancelled) return;
+          const hex = Array.from(new Uint8Array(buf))
+            .map((b) => b.toString(16).padStart(2, "0"))
+            .join("");
+          setSha256Hash(hex);
+        })
+        .catch(() => {
+          if (!cancelled) setSha256Hash("WebCrypto unavailable on non-HTTPS origin");
+        });
+    } else {
+      setSha256Hash("WebCrypto unavailable");
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, auditData]);
+
   if (!isOpen) return null;
 
   const handlePrint = () => {
     window.print();
   };
-
-  const sha256Hash = "8f4a2b91d3e87c059fa231b4097e163d76b1f280a9c45012e8790b12ad3f65e2";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
@@ -140,9 +177,9 @@ export default function EnergyAuditModal({
           {/* Cryptographic Session Verification Hash */}
           <div className="p-3 rounded-xl border border-slate-800 bg-black/60 font-mono text-[10px] text-slate-400 space-y-1">
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 font-bold uppercase">Cryptographic Audit Signature (SHA-256):</span>
+              <span className="text-slate-500 font-bold uppercase">Live Audit Digest (WebCrypto SHA-256):</span>
               <span className="text-emerald-400 flex items-center gap-1 font-bold">
-                <CheckCircle2 className="h-3 w-3" /> VERIFIED
+                <CheckCircle2 className="h-3 w-3" /> COMPUTED
               </span>
             </div>
             <div className="text-slate-300 break-all select-all">{sha256Hash}</div>

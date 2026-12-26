@@ -18,21 +18,20 @@ export default function PredictiveMaintenanceRUL({
   gyroYDps,
   runtimeStr = "0m",
 }: PredictiveMaintenanceRULProps) {
-  // Convert acceleration to estimated ISO 10816 vibration velocity (mm/s RMS)
+  // Estimate continuous RUL smoothly from Asset Health Index & ISO 10816 zone heuristic
   const vibrationVelocityMms = Math.max(0.4, (vibrationMagnitudeG - 1.0) * 15.0 + 0.5);
+  const clampedScore = Math.min(100, Math.max(20, healthScore));
+  const rulHours = Math.round(Math.max(24, 2400 * Math.pow(clampedScore / 100, 3.2)));
 
   let isoZone = "Zone A: Good";
   let isoZoneColor = "text-emerald-400";
-  let rulHours = 2400;
 
   if (bearingFault || vibrationVelocityMms >= 1.8) {
     isoZone = "Zone C: Alert / Unsatisfactory";
     isoZoneColor = "text-amber-400";
-    rulHours = 72;
   } else if (vibrationVelocityMms >= 0.71) {
     isoZone = "Zone B: Acceptable";
     isoZoneColor = "text-blue-400";
-    rulHours = 1200;
   }
 
   return (
@@ -75,7 +74,7 @@ export default function PredictiveMaintenanceRUL({
             </span>
             <span className="text-xs font-semibold text-slate-400">Hours</span>
           </div>
-          <span className="text-[10px] text-slate-500 block mt-1">Based on Weibull degradation hazard rate</span>
+          <span className="text-[10px] text-slate-500 block mt-1">Heuristic curve from Asset Health Index</span>
         </div>
 
         {/* Vibration Velocity RMS */}

@@ -54,7 +54,7 @@ import {
 
 import ScenarioTestbench, { TEST_SCENARIOS } from "@/components/ScenarioTestbench";
 import GridvibeCopilot from "@/components/GridvibeCopilot";
-import HarmonicAnalyzer from "@/components/HarmonicAnalyzer";
+import HarmonicAnalyzer, { HarmonicsTelemetry } from "@/components/HarmonicAnalyzer";
 import PredictiveMaintenanceRUL from "@/components/PredictiveMaintenanceRUL";
 import EnergyAuditModal from "@/components/EnergyAuditModal";
 
@@ -162,6 +162,7 @@ interface PredictiveMaintenanceData {
 
 interface EdgeBenchmarkData {
   inference_latency_us?: number;
+  free_heap_kb?: number;
   ram_usage_kb?: number;
   flash_usage_kb?: number;
   hardware?: string;
@@ -197,6 +198,7 @@ interface BackendStatus {
   delta_i_a?: number;
   total_power_w?: number;
   imu?: IMUData;
+  harmonics?: HarmonicsTelemetry;
   ml_inference?: MLInference;
   analytics?: AnalyticsData;
   predictive_maintenance?: PredictiveMaintenanceData;
@@ -575,7 +577,7 @@ export default function Dashboard() {
   const [showTripModal, setShowTripModal] = useState<boolean>(false);
   const [tripAction, setTripAction] = useState<"TRIP" | "RESET">("TRIP");
   const [operatorName, setOperatorName] = useState<string>("Pushkal (Lead)");
-  const [authToken, setAuthToken] = useState<string>("nilm_sec_token_2026");
+  const [authToken, setAuthToken] = useState<string>("");
 
   // Live Metrics
   const [voltage, setVoltage] = useState(230.0);
@@ -606,6 +608,15 @@ export default function Dashboard() {
     gyro_y_dps: 0.0,
     gyro_z_dps: 0.0,
     vibration_magnitude_g: 1.0,
+  });
+  const [harmonics, setHarmonics] = useState<HarmonicsTelemetry>({
+    source: "standby",
+    thd_pct: 0.9,
+    h1_pct: 100,
+    h3_pct: 0.8,
+    h5_pct: 0.4,
+    h7_pct: 0.2,
+    h9_pct: 0.1,
   });
   const [mlInference, setMlInference] = useState<MLInference>({
     predicted_appliance: "Standby",
@@ -655,7 +666,12 @@ export default function Dashboard() {
 
   // Audio Alerts & Mute state (Web Audio API)
   const [alarmMuted, setAlarmMuted] = useState(false);
+  const alarmMutedRef = useRef(false);
   const lastAlarmTimeRef = useRef<number>(0);
+
+  useEffect(() => {
+    alarmMutedRef.current = alarmMuted;
+  }, [alarmMuted]);
 
   useEffect(() => {
     setMounted(true);
@@ -663,7 +679,7 @@ export default function Dashboard() {
 
   // Web Audio API Synthesizer: zero mp3 files, zero dependencies
   const playAlertTone = (frequency: number = 880, durationMs: number = 320) => {
-    if (alarmMuted) return;
+    if (alarmMutedRef.current) return;
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -785,6 +801,9 @@ export default function Dashboard() {
         if (data.imu) {
           setImu(data.imu);
         }
+        if (data.harmonics) {
+          setHarmonics(data.harmonics);
+        }
         if (data.ml_inference) {
           setMlInference(data.ml_inference);
         }
@@ -856,14 +875,20 @@ export default function Dashboard() {
       isMounted = false;
       clearInterval(intervalId);
     };
-  }, [bufferSeconds, alarmMuted, activeSource]);
+  }, [bufferSeconds, activeSource]);
 
   const handleSwitchSource = (nextSource: TelemetrySource) => {
     if (nextSource === activeSource) return;
     setActiveSource(nextSource);
     setChartData(chartBuffersRef.current[nextSource]);
-    setConnectionState("connecting");
-    setStatusMode(nextSource === "hardware" ? "Switching to Hardware..." : "Switching to Wokwi...");
+    const nextSummary = nextSource === "hardware" ? sourcesOverview.hardware : sourcesOverview.wokwi;
+    if (nextSummary?.status !== "ONLINE") {
+      setConnectionState("offline");
+      setStatusMode(nextSource === "hardware" ? "Hardware Standby" : "Wokwi Standby");
+    } else {
+      setConnectionState("live");
+      setStatusMode(nextSource === "hardware" ? "Live • Hardware" : "Live • Wokwi");
+    }
     // Keep backend default active_source synchronized in the background
     fetch(SOURCE_API_URL, {
       method: "POST",
@@ -885,6 +910,7 @@ export default function Dashboard() {
       setTotalPower(sc.total_power_w);
       setAppliances(sc.appliances);
       setImu(sc.imu);
+      setHarmonics({ source: "reference" });
       setMlInference(sc.ml_inference);
       setMaintenance(sc.predictive_maintenance);
       setBreakerStatus(sc.breaker_status);
@@ -920,6 +946,10 @@ export default function Dashboard() {
   };
 
   const handleConfirmTrip = async () => {
+    if (authToken.trim().length < 4) {
+      alert("Please enter the security authentication token (at least 4 characters).");
+      return;
+    }
     try {
       setIsControlling(true);
       const res = await fetch(CONTROL_API_URL, {
@@ -940,7 +970,8 @@ export default function Dashboard() {
         setShowTripModal(false);
       } else {
         const err = await res.json();
-        alert(`Command Rejected: ${err.detail || "Authentication Failed"}`);
+        const detailMsg = typeof err.detail === "string" ? err.detail : "Authentication Failed";
+        alert(`Command Rejected: ${detailMsg}`);
       }
     } catch (err) {
       console.error("Failed to send remote control command:", err);
@@ -1968,7 +1999,7 @@ export default function Dashboard() {
                       Raw Electrical Waveforms & Multi-Sensor Kinetic Vector Stream
                     </h2>
                     <p className="mt-1 text-xs text-slate-400 leading-relaxed">
-                      1000 Hz continuous analog RMS sampling on ADC1_CH6 (GPIO 34). I2C IMU rotational angular velocity (MPU-6050) fused at the edge to eliminate ceiling fan vs solid-state charger ambiguity.
+                      5 kHz burst AC RMS + Goertzel harmonic DFT on ADC1_CH6 (GPIO 34). I2C IMU rotational angular velocity (MPU-6050) fused at the edge to eliminate ceiling fan vs solid-state charger ambiguity.
                     </p>
                   </div>
 
@@ -2355,14 +2386,14 @@ export default function Dashboard() {
                           DSO CHANNEL A
                         </span>
                         <h2 className="text-base font-bold tracking-tight text-white sm:text-lg">
-                          Digital Storage Oscilloscope & Power Quality (1000 Hz)
+                          Digital Storage Oscilloscope & Power Quality (1 Hz Stream)
                         </h2>
                       </div>
                       <div className="hidden sm:flex items-center gap-2 text-[10px] font-mono text-slate-500 mt-0.5">
-                        <span className="text-cyan-400">CH1: 230V AC</span> | 
-                        <span className="text-blue-400">CH2: SCT-013 CT</span> | 
+                        <span className="text-cyan-400">CH1: 230V Nominal (Assumed)</span> | 
+                        <span className="text-blue-400">CH2: SCT-013 CT (5 kHz RMS)</span> | 
                         <span>TIMEBASE: 1s/div</span> | 
-                        <span className="text-emerald-400">TRIG: AUTO (0.10A)</span>
+                        <span className="text-emerald-400">TRIG: AUTO (0.15A)</span>
                       </div>
                     <span className="rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] font-mono text-blue-400">
                       {chartData.length} live pts
@@ -2441,6 +2472,7 @@ export default function Dashboard() {
                     totalCurrent={totalCurrent}
                     totalPower={totalPower}
                     activeAppliance={mlInference.predicted_appliance || "Standby"}
+                    harmonics={harmonics}
                   />
                 </div>
               ) : (
@@ -2640,8 +2672,10 @@ export default function Dashboard() {
                 </div>
                 <p className="mt-1 text-xs text-slate-500">Xtensa Dual-Core 240MHz (ESP32)</p>
                 <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400 border-t border-slate-800 pt-2.5">
-                  <span>Zero Cloud Dependency:</span>
-                  <span className="font-semibold text-blue-400">100% On-Chip</span>
+                  <span>{benchmark.free_heap_kb ? "ESP32 Free Heap:" : "Zero Cloud Dependency:"}</span>
+                  <span className="font-semibold text-blue-400">
+                    {benchmark.free_heap_kb ? `${benchmark.free_heap_kb} KB Free` : "100% On-Chip"}
+                  </span>
                 </div>
               </div>
 
@@ -3346,9 +3380,13 @@ export default function Dashboard() {
                   <input
                     type="password"
                     value={authToken}
+                    placeholder="Enter control passphrase..."
                     onChange={(e) => setAuthToken(e.target.value)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white focus:border-blue-500 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
                   />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Verified by Render backend (`NILM_CONTROL_SECRET`). Never stored in client code.
+                  </p>
                 </div>
               </div>
 
