@@ -61,8 +61,26 @@ import EnergyAuditModal from "@/components/EnergyAuditModal";
 // Permanent Render Cloud Backend Endpoints
 const API_URL = "https://nilm-backend.onrender.com/api/status";
 const CONTROL_API_URL = "https://nilm-backend.onrender.com/api/control";
+const SOURCE_API_URL = "https://nilm-backend.onrender.com/api/source";
 
+export type TelemetrySource = "wokwi" | "hardware";
 export type ConnectionState = "connecting" | "waking_server" | "live" | "stale" | "offline" | "error";
+
+export interface SourceChannelSummary {
+  device_id?: string;
+  status?: string;
+  mode?: string;
+  last_seen?: string | null;
+  total_current_a?: number;
+  predicted_appliance?: string;
+  breaker_status?: string;
+}
+
+export interface SourcesOverview {
+  active_source?: string;
+  wokwi?: SourceChannelSummary;
+  hardware?: SourceChannelSummary;
+}
 
 export interface AuditRecord {
   id: number;
@@ -166,6 +184,8 @@ interface RecentEvent {
 interface BackendStatus {
   timestamp?: string;
   simulation_mode?: boolean;
+  active_source?: string;
+  sources?: SourcesOverview;
   mode?: string;
   edge_node?: EdgeNodeInfo;
   breaker_status?: "ARMED" | "TRIPPED" | string;
@@ -534,6 +554,12 @@ export default function Dashboard() {
   const [packetFlash, setPacketFlash] = useState<boolean>(false);
   const [wakingElapsed, setWakingElapsed] = useState<number>(0);
   const [edgeNode, setEdgeNode] = useState<EdgeNodeInfo>({ status: "ONLINE", mode: "WOKWI_SIMULATION" });
+  const [activeSource, setActiveSource] = useState<TelemetrySource>("wokwi");
+  const [sourcesOverview, setSourcesOverview] = useState<SourcesOverview>({
+    active_source: "wokwi",
+    wokwi: { status: "OFFLINE", device_id: "esp32-wokwi-01" },
+    hardware: { status: "OFFLINE", device_id: "esp32-hardware-01" },
+  });
   const [recentAudits, setRecentAudits] = useState<AuditRecord[]>([]);
 
   // Advanced Software Features: Testbench, Copilot, DSO FFT/Waveform, ISO 50001 Audit
@@ -610,9 +636,18 @@ export default function Dashboard() {
   });
   const [events, setEvents] = useState<RecentEvent[]>([]);
 
-  // Chart Telemetry Points & buffer
+  // Chart Telemetry Points & buffer (isolated per source so switching preserves history)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [chartData, setChartData] = useState<Array<Record<string, any>>>([]);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const chartBuffersRef = useRef<Record<TelemetrySource, Array<Record<string, any>>>>({
+    wokwi: [],
+    hardware: [],
+  });
+  const lastSeenTimestampRef = useRef<Record<TelemetrySource, string>>({
+    wokwi: "",
+    hardware: "",
+  });
   const [bufferSeconds, setBufferSeconds] = useState(30);
 
   // Hidden traces
@@ -650,20 +685,20 @@ export default function Dashboard() {
   };
 
   // --------------------------------------------------------------------------
-  // Polling Hook: 6-State Connection FSM with Render Cold-Start Tracker
+  // Polling Hook: 6-State Connection FSM with Dual-Source Channel Isolation
   // --------------------------------------------------------------------------
   useEffect(() => {
     let isMounted = true;
-    let lastSeenTimestamp = "";
     let failureStreak = 0;
     let wakeSecondsCounter = 0;
+    const currentSource = activeSource;
 
     const fetchStatus = async () => {
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 4000);
 
-        const res = await fetch(API_URL, {
+        const res = await fetch(`${API_URL}?source=${currentSource}`, {
           signal: controller.signal,
           headers: {
             Accept: "application/json",
@@ -683,6 +718,10 @@ export default function Dashboard() {
         setWakingElapsed(0);
         setIsConnected(true);
 
+        if (data.sources) {
+          setSourcesOverview(data.sources);
+        }
+
         if (activeScenarioKeyRef.current) {
           // Virtual Scenario Injection active: keep injected electrical & IMU telemetry untouched
           return;
@@ -691,19 +730,20 @@ export default function Dashboard() {
         const rawTimestamp = data.timestamp || "";
         const nowMs = Date.now();
         const packetAgeMs = rawTimestamp ? nowMs - new Date(rawTimestamp).getTime() : 999999;
+        const sourceLabel = currentSource === "hardware" ? "Hardware" : "Wokwi";
 
-        if (data.edge_node?.status === "OFFLINE") {
+        if (data.edge_node?.status === "OFFLINE" || !rawTimestamp) {
           setConnectionState("offline");
-          setStatusMode("Edge Node Offline (Standby)");
+          setStatusMode(`${sourceLabel} Standby`);
         } else if (packetAgeMs < 20000) {
           setConnectionState("live");
-          setStatusMode(data.mode ? `Live (${data.mode})` : "Live 1Hz Telemetry");
+          setStatusMode(`Live • ${sourceLabel}`);
         } else if (packetAgeMs < 60000) {
           setConnectionState("stale");
-          setStatusMode("Stale Telemetry (>20s)");
+          setStatusMode(`${sourceLabel} Stale (>20s)`);
         } else {
           setConnectionState("offline");
-          setStatusMode("Edge Node Quiescent");
+          setStatusMode(`${sourceLabel} Quiescent`);
         }
 
         if (data.edge_node) {
@@ -767,13 +807,11 @@ export default function Dashboard() {
         if (data.edge_benchmark) {
           setBenchmark(data.edge_benchmark);
         }
-        if (data.recent_events && data.recent_events.length > 0) {
-          setEvents(data.recent_events);
-        }
+        setEvents(data.recent_events ?? []);
 
-        // Only append to the live chart when a fresh packet actually arrives from ESP32
-        if (rawTimestamp && rawTimestamp !== lastSeenTimestamp) {
-          lastSeenTimestamp = rawTimestamp;
+        // Only append to the selected source's live chart when a fresh packet arrives
+        if (rawTimestamp && rawTimestamp !== lastSeenTimestampRef.current[currentSource]) {
+          lastSeenTimestampRef.current[currentSource] = rawTimestamp;
           setPacketFlash(true);
           setTimeout(() => setPacketFlash(false), 350);
 
@@ -787,10 +825,9 @@ export default function Dashboard() {
             newPoint[appName] = detail.current_rms_a ?? 0.0;
           });
 
-          setChartData((prev) => {
-            const updated = [...prev, newPoint];
-            return updated.slice(-bufferSeconds);
-          });
+          const updatedBuf = [...chartBuffersRef.current[currentSource], newPoint].slice(-bufferSeconds);
+          chartBuffersRef.current[currentSource] = updatedBuf;
+          setChartData(updatedBuf);
         }
       } catch {
         if (!isMounted) return;
@@ -819,7 +856,23 @@ export default function Dashboard() {
       isMounted = false;
       clearInterval(intervalId);
     };
-  }, [bufferSeconds, alarmMuted]);
+  }, [bufferSeconds, alarmMuted, activeSource]);
+
+  const handleSwitchSource = (nextSource: TelemetrySource) => {
+    if (nextSource === activeSource) return;
+    setActiveSource(nextSource);
+    setChartData(chartBuffersRef.current[nextSource]);
+    setConnectionState("connecting");
+    setStatusMode(nextSource === "hardware" ? "Switching to Hardware..." : "Switching to Wokwi...");
+    // Keep backend default active_source synchronized in the background
+    fetch(SOURCE_API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source: nextSource }),
+    }).catch(() => {
+      // Non-critical; dashboard already queries ?source= explicitly
+    });
+  };
 
   // Virtual Hardware Testbench Scenario Injector Handler
   const handleSelectScenario = (key: string | null) => {
@@ -876,6 +929,7 @@ export default function Dashboard() {
           command: tripAction,
           auth_token: authToken,
           operator: operatorName,
+          source: activeSource,
           command_id: `cmd_${Date.now()}`
         }),
       });
@@ -900,6 +954,7 @@ export default function Dashboard() {
   };
 
   const handleClearChart = () => {
+    chartBuffersRef.current[activeSource] = [];
     setChartData([]);
   };
 
@@ -954,7 +1009,7 @@ export default function Dashboard() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.setAttribute("download", `NILM_Audit_Telemetry_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute("download", `NILM_Audit_${activeSource.toUpperCase()}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1120,14 +1175,27 @@ export default function Dashboard() {
             {/* Mobile Pill Sub-Bar (Visible only on mobile screens) */}
             <div className="flex sm:hidden items-center justify-between gap-1.5 overflow-x-auto text-[10px] pt-1 border-t border-slate-800/60">
               <div className="flex items-center gap-1.5 shrink-0">
-                <span className="flex items-center gap-1 rounded bg-blue-500/10 px-1.5 py-0.5 font-bold uppercase text-blue-400 ring-1 ring-blue-500/20">
-                  <span
-                    className={`inline-block h-1.5 w-1.5 rounded-full ${
-                      packetFlash ? "bg-emerald-400 scale-125 shadow-[0_0_8px_#34d399]" : "bg-blue-400/60"
+                {/* Mobile Wokwi <-> Hardware Switcher */}
+                <div className="flex items-center rounded-md border border-slate-800 bg-slate-900 p-0.5 text-[10px]">
+                  <button
+                    onClick={() => handleSwitchSource("wokwi")}
+                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold transition-all ${
+                      activeSource === "wokwi" ? "bg-cyan-600 text-white" : "text-slate-400"
                     }`}
-                  />
-                  1Hz
-                </span>
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${sourcesOverview.wokwi?.status === "ONLINE" ? "bg-emerald-400" : "bg-slate-600"}`} />
+                    Wokwi
+                  </button>
+                  <button
+                    onClick={() => handleSwitchSource("hardware")}
+                    className={`flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold transition-all ${
+                      activeSource === "hardware" ? "bg-emerald-600 text-white" : "text-slate-400"
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${sourcesOverview.hardware?.status === "ONLINE" ? "bg-emerald-300 animate-pulse" : "bg-slate-600"}`} />
+                    Real HW
+                  </button>
+                </div>
                 <span
                   className={`rounded px-1.5 py-0.5 font-bold uppercase ring-1 ${
                     todTariff.slot === "PEAK"
@@ -1160,6 +1228,47 @@ export default function Dashboard() {
 
             {/* Desktop Mode Switcher + Sound Mute + Connection Status Badge */}
             <div className="hidden md:flex items-center gap-2">
+              {/* Dual Source Live Switcher: Wokwi Sim <-> Real Hardware */}
+              <div
+                className="flex items-center rounded-xl border border-slate-800 bg-slate-900/90 p-1 text-xs"
+                title="Switch live telemetry & breaker control between Wokwi Simulation and Real ESP32 Hardware"
+              >
+                <button
+                  onClick={() => handleSwitchSource("wokwi")}
+                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-all ${
+                    activeSource === "wokwi"
+                      ? "bg-cyan-600 text-white shadow-sm font-semibold"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      sourcesOverview.wokwi?.status === "ONLINE"
+                        ? "bg-emerald-300 shadow-[0_0_6px_#6ee7b7] animate-pulse"
+                        : "bg-slate-600"
+                    }`}
+                  />
+                  <span>Wokwi Sim</span>
+                </button>
+                <button
+                  onClick={() => handleSwitchSource("hardware")}
+                  className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-all ${
+                    activeSource === "hardware"
+                      ? "bg-emerald-600 text-white shadow-sm font-semibold"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      sourcesOverview.hardware?.status === "ONLINE"
+                        ? "bg-emerald-300 shadow-[0_0_6px_#6ee7b7] animate-pulse"
+                        : "bg-slate-600"
+                    }`}
+                  />
+                  <span>Real Hardware</span>
+                </button>
+              </div>
+
               {/* Audio Alarm Mute Toggle */}
               <button
                 onClick={() => setAlarmMuted(!alarmMuted)}
@@ -1266,7 +1375,7 @@ export default function Dashboard() {
                 ) : connectionState === "offline" ? (
                   <>
                     <WifiOff className="h-3.5 w-3.5" />
-                    <span>Node Standby</span>
+                    <span>{statusMode}</span>
                   </>
                 ) : connectionState === "error" ? (
                   <>
@@ -3210,10 +3319,15 @@ export default function Dashboard() {
                     : "Re-arming the breaker will re-engage the mains contactor, restoring line voltage to all branch circuits."}
                 </p>
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 font-mono text-[11px]">
-                  <div><span className="text-slate-500">Target:</span> RELAY_MAIN (GPIO 2)</div>
+                  <div>
+                    <span className="text-slate-500">Target Node:</span>{" "}
+                    <strong className={activeSource === "hardware" ? "text-emerald-400" : "text-cyan-400"}>
+                      {activeSource === "hardware" ? "esp32-hardware-01 (Real)" : "esp32-wokwi-01 (Sim)"}
+                    </strong>
+                  </div>
                   <div><span className="text-slate-500">Topic:</span> nilm/pushkal/control</div>
                   <div><span className="text-slate-500">Action:</span> <strong className={tripAction === "TRIP" ? "text-rose-400" : "text-emerald-400"}>{tripAction}</strong></div>
-                  <div><span className="text-slate-500">Node Mode:</span> {edgeNode.mode || "WOKWI_SIMULATION"}</div>
+                  <div><span className="text-slate-500">Node Mode:</span> {edgeNode.mode || (activeSource === "hardware" ? "PHYSICAL_HARDWARE" : "WOKWI_SIMULATION")}</div>
                 </div>
               </div>
 
